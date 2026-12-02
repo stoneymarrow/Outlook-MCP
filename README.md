@@ -90,19 +90,13 @@ OUTLOOK_USER_EMAIL=you@yourdomain.com
 
 ### Claude Code
 
-Add to `~/.claude/.mcp.json`:
+Register it at user scope, which Claude Code stores in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json` for a separate config dir; run the command once per config dir):
 
-```json
-{
-  "mcpServers": {
-    "outlook-mcp": {
-      "command": "uv",
-      "args": ["run", "main.py"],
-      "cwd": "/path/to/Outlook-MCP"
-    }
-  }
-}
 ```
+claude mcp add --scope user outlook-mcp -- uv --directory /path/to/Outlook-MCP run main.py
+```
+
+Claude Code does not read `~/.claude/.mcp.json`, and its server entries have no `cwd` field, so `uv --directory` points at the repo. Check with `claude mcp list`.
 
 ### Claude Desktop
 
@@ -122,7 +116,7 @@ Add to `%APPDATA%/Claude/claude_desktop_config.json` (Windows) or `~/Library/App
 
 ## Tools (21)
 
-### Email
+### Reading email
 
 #### `read_inbox`
 List recent inbox emails, newest first. Supports filtering.
@@ -147,6 +141,8 @@ read_email(message_id="AAMkAG...")
 ```
 
 Returns: subject, from, to, cc, body (HTML/text), attachments flag.
+When the email has attachments, it also returns `attachments` (the same fields as `list_attachments`) and an `attachmentHint` naming `download_attachment`.
+List results from `read_inbox`, `list_folder_messages`, and `search_emails` carry an `attachmentHint` on each message with `hasAttachments`.
 
 #### `list_folder_messages`
 List messages in any mail folder, with an optional lower date bound.
@@ -161,6 +157,45 @@ Keyword search across subject, body, and sender.
 ```
 search_emails(query="quarterly report", top=10)
 ```
+
+### Attachments
+
+#### `list_attachments`
+List every attachment on an email.
+The tool follows every Graph `@odata.nextLink`, including pages after the first.
+
+```
+list_attachments(message_id="AAMkAG...")
+```
+
+Returns: id, name, contentType, size (bytes), kind, and inline status.
+The kind is `fileAttachment`, `itemAttachment`, or `referenceAttachment`.
+
+#### `download_attachment`
+Deliver a file attachment to a caller-selected local directory.
+The file bytes are streamed directly from Graph's raw attachment endpoint and never enter the MCP response.
+
+```
+download_attachment(
+    message_id="AAMkAG...",
+    attachment_id="AAMkAG...",
+    destination_directory="/path/to/quarantine",
+)
+```
+
+Returns only delivery metadata: original filename, saved filename and path, content type, delivered byte size, SHA-256, attachment kind, and inline status.
+Ordinary filenames are preserved.
+Unsafe path characters and traversal sequences are sanitized, collisions receive numeric suffixes, existing files are never overwritten, and incomplete temporary files are removed.
+
+The default decoded-size limit is 100 MiB and the default total download timeout is 30 seconds.
+Callers can lower either limit with `max_bytes` and `timeout_seconds`.
+Inline `fileAttachment` values are supported.
+Downloads of `itemAttachment` and `referenceAttachment` fail with the typed `unsupported_attachment_kind` error.
+
+The server writes bytes only and never opens, parses, or executes them.
+The caller owns quarantine policy and its processed-message or processed-attachment ID ledger.
+
+### Sending and moving email
 
 #### `send_email`
 Send a new email.
@@ -236,43 +271,6 @@ file_emails(moves=[
 ```
 
 Creates `Clients/Acme` as a nested folder if it doesn't exist. Returns count of filed emails and per-email status.
-
-### Attachments
-
-#### `list_attachments`
-List every attachment on an email.
-The tool follows every Graph `@odata.nextLink`, including pages after the first.
-
-```
-list_attachments(message_id="AAMkAG...")
-```
-
-Returns: id, name, contentType, size (bytes), kind, and inline status.
-The kind is `fileAttachment`, `itemAttachment`, or `referenceAttachment`.
-
-#### `download_attachment`
-Deliver a file attachment to a caller-selected local directory.
-The file bytes are streamed directly from Graph's raw attachment endpoint and never enter the MCP response.
-
-```
-download_attachment(
-    message_id="AAMkAG...",
-    attachment_id="AAMkAG...",
-    destination_directory="/path/to/quarantine",
-)
-```
-
-Returns only delivery metadata: original filename, saved filename and path, content type, delivered byte size, SHA-256, attachment kind, and inline status.
-Ordinary filenames are preserved.
-Unsafe path characters and traversal sequences are sanitized, collisions receive numeric suffixes, existing files are never overwritten, and incomplete temporary files are removed.
-
-The default decoded-size limit is 100 MiB and the default total download timeout is 30 seconds.
-Callers can lower either limit with `max_bytes` and `timeout_seconds`.
-Inline `fileAttachment` values are supported.
-Downloads of `itemAttachment` and `referenceAttachment` fail with the typed `unsupported_attachment_kind` error.
-
-The server writes bytes only and never opens, parses, or executes them.
-The caller owns quarantine policy and its processed-message or processed-attachment ID ledger.
 
 ### Folders
 

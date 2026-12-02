@@ -160,6 +160,11 @@ _MSG_LIST_FIELDS = (
     "id,internetMessageId,subject,from,receivedDateTime,isRead,hasAttachments"
 )
 _MSG_FULL_FIELDS = f"{_MSG_LIST_FIELDS},body,toRecipients,ccRecipients,conversationId"
+_ATTACHMENT_HINT = (
+    "has attachments: call list_attachments(message_id) for attachment IDs, then "
+    "download_attachment(message_id, attachment_id, destination_directory) "
+    "to save a file locally"
+)
 
 
 def _fmt_message(m: dict, full: bool = False) -> dict:
@@ -174,6 +179,8 @@ def _fmt_message(m: dict, full: bool = False) -> dict:
         "isRead": m.get("isRead", False),
         "hasAttachments": m.get("hasAttachments", False),
     }
+    if out["hasAttachments"]:
+        out["attachmentHint"] = _ATTACHMENT_HINT
     if full:
         body = m.get("body", {})
         out["bodyType"] = body.get("contentType", "text")
@@ -213,6 +220,9 @@ async def read_inbox(
 ) -> str:
     """List recent inbox emails, newest first.
 
+    Emails with attachments carry an ``attachmentHint``: fetch files with
+    list_attachments then download_attachment.
+
     Args:
         top: Number of emails to return (max 50).
         sender: Filter by exact sender email address.
@@ -242,12 +252,26 @@ async def read_inbox(
 
 @mcp.tool()
 async def read_email(message_id: str) -> str:
-    """Get full content of a specific email by its ID."""
+    """Get full content of a specific email by its ID.
+
+    If the email has attachments, the result also lists them (id, name, kind,
+    size) with a hint: save a file with
+    download_attachment(message_id, attachment_id, destination_directory).
+    """
     data = await _graph_get(
         f"/messages/{message_id}",
         params={"$select": _MSG_FULL_FIELDS},
     )
-    return json.dumps(_fmt_message(data, full=True), indent=1)
+    out = _fmt_message(data, full=True)
+    if out["hasAttachments"]:
+        attachments = [_fmt_attachment(a) for a in await _list_all_attachments(message_id)]
+        out["attachments"] = attachments
+        out["attachmentHint"] = (
+            f"has {len(attachments)} attachment(s): call "
+            "download_attachment(message_id, attachment_id, destination_directory) "
+            "with an id above to save a fileAttachment locally"
+        )
+    return json.dumps(out, indent=1)
 
 
 @mcp.tool()
@@ -283,6 +307,9 @@ async def list_folder_messages(
 async def search_emails(query: str, top: int = 20) -> str:
     """Search emails by keyword across subject, body, and sender.
 
+    Results with attachments carry an ``attachmentHint``: fetch files with
+    list_attachments then download_attachment.
+
     Args:
         query: Search keyword or phrase.
         top: Max results (max 50).
@@ -297,6 +324,479 @@ async def search_emails(query: str, top: int = 20) -> str:
         },
     )
     return json.dumps([_fmt_message(m) for m in data.get("value", [])], indent=1)
+
+
+# ---------------------------------------------------------------------------
+# Attachments
+# ---------------------------------------------------------------------------
+_ATTACH_LIST_FIELDS = "id,name,contentType,size,isInline"
+_ATTACHMENT_KINDS = frozenset(
+    {"fileAttachment", "itemAttachment", "referenceAttachment"}
+)
+
+
+class AttachmentDeliveryError(RuntimeError):
+    """Base class for typed attachment-delivery failures."""
+
+    code = "attachment_delivery_error"
+
+
+class UnsupportedAttachmentKindError(AttachmentDeliveryError):
+    """Raised when Graph cannot provide a supported file payload."""
+
+    code = "unsupported_attachment_kind"
+
+    def __init__(self, attachment_id: str, kind: str) -> None:
+        self.attachment_id = attachment_id
+        self.kind = kind
+        super().__init__(
+            f"{self.code}: attachment {attachment_id!r} has kind {kind!r}; "
+            "only fileAttachment downloads are supported"
+        )
+
+
+class AttachmentTooLargeError(AttachmentDeliveryError):
+    """Raised before a download can exceed the configured decoded-size cap."""
+
+    code = "attachment_too_large"
+
+
+class AttachmentSizeMismatchError(AttachmentDeliveryError):
+    """Raised when Graph attachment metadata is internally invalid.
+
+    Note: this never compares the delivered decoded byte count to Graph's
+    declared ``size`` field. Graph reports the MIME/base64-encoded size while
+    the raw ``$value`` endpoint returns decoded bytes, so the two legitimately
+    differ. It only guards against nonsensical metadata (e.g. a negative size).
+    """
+
+    code = "attachment_size_mismatch"
+
+
+class AttachmentIntegrityError(AttachmentDeliveryError):
+    """Raised when delivered bytes fail structural integrity validation.
+
+    The delivered file is preserved on disk (never deleted) so a false-positive
+    gate can never destroy valid data; ``path`` names where the bytes were kept.
+    """
+
+    code = "attachment_integrity_failed"
+
+    def __init__(self, filename: str, path: str, reason: str):
+        self.filename = filename
+        self.path = path
+        self.reason = reason
+        super().__init__(
+            f"{self.code}: delivered attachment {filename!r} failed integrity "
+            f"validation ({reason}); the bytes were preserved for inspection "
+            f"at {path}"
+        )
+
+
+# Structural integrity is validated from magic-number signatures, not by fully
+# parsing content. We key off the delivered bytes themselves rather than Graph's
+# declared content type, since a content type can misdescribe the payload.
+_INTEGRITY_HEADER_BYTES = 8
+_INTEGRITY_TAIL_BYTES = 2048
+_PDF_MAGIC = b"%PDF-"
+_PDF_EOF = b"%%EOF"
+_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+_ZIP_EOCD = b"PK\x05\x06"
+
+
+def _verify_delivered_integrity(
+    *,
+    filename: str,
+    path: str,
+    header: bytes,
+    tail: bytes,
+    delivered_size: int,
+    has_declared_size: bool,
+    declared_size: int,
+) -> None:
+    """Validate delivered bytes on their own terms, never against the MIME size.
+
+    Confirms structural integrity for formats the payload's own magic bytes
+    identify (PDF trailer, ZIP end-of-central-directory), which catches genuine
+    truncation. Unknown formats carry no structural claim and pass on the hash
+    alone. Raises :class:`AttachmentIntegrityError` (leaving the file in place)
+    when a recognized container is truncated.
+    """
+    if has_declared_size and declared_size > 0 and delivered_size == 0:
+        # Graph expected content but the raw endpoint returned nothing.
+        raise AttachmentIntegrityError(
+            filename, path, "delivered zero bytes for a non-empty attachment"
+        )
+    if header.startswith(_PDF_MAGIC):
+        if _PDF_EOF not in tail:
+            raise AttachmentIntegrityError(
+                filename, path, "PDF is missing its %%EOF trailer (truncated)"
+            )
+    elif any(header.startswith(magic) for magic in _ZIP_MAGICS):
+        if _ZIP_EOCD not in tail:
+            raise AttachmentIntegrityError(
+                filename,
+                path,
+                "ZIP container is missing its end-of-central-directory "
+                "record (truncated)",
+            )
+
+
+class UnsafeAttachmentDestinationError(AttachmentDeliveryError):
+    """Raised when a destination cannot be used without following a symlink."""
+
+    code = "unsafe_attachment_destination"
+
+
+def _attachment_kind(attachment: dict) -> str:
+    odata_type = str(attachment.get("@odata.type", ""))
+    kind = odata_type.rsplit(".", 1)[-1].lstrip("#")
+    return kind if kind in _ATTACHMENT_KINDS else "unknownAttachment"
+
+
+def _fmt_attachment(a: dict) -> dict:
+    return {
+        "id": a["id"],
+        "name": a.get("name", "unnamed"),
+        "contentType": a.get("contentType", ""),
+        "size": a.get("size", 0),
+        "kind": _attachment_kind(a),
+        "isInline": bool(a.get("isInline", False)),
+    }
+
+
+def _validate_graph_next_link(next_link: str) -> str:
+    """Keep bearer credentials on Microsoft Graph while following pagination."""
+    parsed = urlsplit(next_link)
+    if parsed.scheme or parsed.netloc:
+        if parsed.scheme != "https" or parsed.hostname != "graph.microsoft.com":
+            raise RuntimeError("Graph pagination returned an untrusted nextLink")
+    elif not next_link.startswith("/"):
+        raise RuntimeError("Graph pagination returned an invalid nextLink")
+    return next_link
+
+
+async def _list_all_attachments(message_id: str) -> list[dict]:
+    path = f"/messages/{_graph_path_segment(message_id)}/attachments"
+    params: dict | None = {"$select": _ATTACH_LIST_FIELDS}
+    attachments: list[dict] = []
+    seen_links: set[str] = set()
+
+    while path:
+        data = await _graph_get(path, params=params)
+        attachments.extend(data.get("value", []))
+        next_link = data.get("@odata.nextLink")
+        if not next_link:
+            break
+        path = _validate_graph_next_link(str(next_link))
+        if path in seen_links:
+            raise RuntimeError("Graph pagination returned a repeated nextLink")
+        seen_links.add(path)
+        params = None
+
+    return attachments
+
+
+@mcp.tool()
+async def list_attachments(message_id: str) -> str:
+    """List an email's attachments (files such as xlsx, pdf, docx) with their IDs.
+
+    Step 1 of fetching an attachment; step 2 is download_attachment with an id
+    from this list.
+
+    Args:
+        message_id: ID of the email (from read_inbox, search_emails, read_email).
+
+    Returns file, inline file, item, and reference attachment metadata. Item
+    and reference attachments are visible here but cannot be downloaded.
+    """
+    attachments = await _list_all_attachments(message_id)
+    return json.dumps([_fmt_attachment(a) for a in attachments], indent=1)
+
+
+def _sanitize_attachment_filename(filename: str) -> str:
+    """Return one safe path segment while preserving ordinary filenames."""
+    sanitized = filename.replace("/", "_").replace("\\", "_")
+    sanitized = "".join(
+        "_" if ord(character) < 32 or ord(character) == 127 else character
+        for character in sanitized
+    )
+    while ".." in sanitized:
+        sanitized = sanitized.replace("..", "_")
+    sanitized = sanitized.replace("\x00", "_")
+    if sanitized in {"", ".", ".."}:
+        return "unnamed-attachment"
+    return sanitized
+
+
+def _safe_destination_directory(destination_directory: str) -> Path:
+    if not destination_directory or "\x00" in destination_directory:
+        raise UnsafeAttachmentDestinationError("Invalid destination directory")
+
+    requested_destination = Path(destination_directory).expanduser().absolute()
+    try:
+        requested_info = requested_destination.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(requested_info.st_mode):
+            raise UnsafeAttachmentDestinationError(
+                "Destination directory cannot be a symlink"
+            )
+
+    destination = requested_destination.resolve(strict=False)
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        info = destination.lstat()
+    except OSError as error:
+        raise UnsafeAttachmentDestinationError(
+            f"Cannot inspect destination directory: {error}"
+        ) from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise UnsafeAttachmentDestinationError(
+            "Destination must be a real directory, not a symlink or file"
+        )
+    return destination
+
+
+def _deduplicated_filename(directory_fd: int, filename: str) -> tuple[str, int]:
+    suffix = Path(filename).suffix
+    stem = filename[: -len(suffix)] if suffix else filename
+    collision_number = 0
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    while True:
+        candidate = (
+            filename
+            if collision_number == 0
+            else f"{stem} ({collision_number}){suffix}"
+        )
+        try:
+            reservation_fd = os.open(
+                candidate,
+                flags,
+                0o600,
+                dir_fd=directory_fd,
+            )
+            return candidate, reservation_fd
+        except FileExistsError:
+            collision_number += 1
+
+
+def _unlink_if_present(filename: str | None, directory_fd: int) -> None:
+    if not filename:
+        return
+    try:
+        os.unlink(filename, dir_fd=directory_fd)
+    except FileNotFoundError:
+        pass
+
+
+async def _download_file_attachment(
+    message_id: str,
+    attachment: dict,
+    destination_directory: str,
+    max_bytes: int,
+    timeout_seconds: float,
+) -> dict:
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be greater than zero")
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be greater than zero")
+
+    has_declared_size = attachment.get("size") is not None
+    declared_size = int(attachment.get("size", 0) or 0)
+    if declared_size < 0:
+        raise AttachmentSizeMismatchError(
+            f"Graph declared an invalid attachment size of {declared_size} bytes"
+        )
+    if declared_size > max_bytes:
+        raise AttachmentTooLargeError(
+            f"Attachment declares {declared_size} bytes, above the "
+            f"{max_bytes}-byte limit"
+        )
+
+    destination = _safe_destination_directory(destination_directory)
+    directory_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        directory_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        directory_flags |= os.O_NOFOLLOW
+    directory_fd = os.open(destination, directory_flags)
+    temporary_name = f".attachment-{uuid.uuid4().hex}.partial"
+    temporary_fd: int | None = None
+    final_name: str | None = None
+    reservation_fd: int | None = None
+    delivered = False
+
+    try:
+        temporary_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            temporary_flags |= os.O_NOFOLLOW
+        temporary_fd = os.open(
+            temporary_name,
+            temporary_flags,
+            0o600,
+            dir_fd=directory_fd,
+        )
+
+        attachment_id = str(attachment["id"])
+        raw_path = (
+            f"/messages/{_graph_path_segment(message_id)}/attachments/"
+            f"{_graph_path_segment(attachment_id)}/$value"
+        )
+        delivered_size = 0
+        digest = hashlib.sha256()
+        header = b""
+        tail = b""
+
+        with os.fdopen(temporary_fd, "wb", closefd=True) as output:
+            temporary_fd = None
+            async with asyncio.timeout(timeout_seconds):
+                async with _http.stream(
+                    "GET",
+                    raw_path,
+                    headers=_auth_headers(),
+                    timeout=httpx.Timeout(timeout_seconds),
+                ) as response:
+                    if response.status_code >= 400:
+                        await response.aread()
+                        _raise_graph_error(response)
+                    content_length = response.headers.get("Content-Length")
+                    if content_length and int(content_length) > max_bytes:
+                        raise AttachmentTooLargeError(
+                            f"Attachment response exceeds the {max_bytes}-byte limit"
+                        )
+                    async for chunk in response.aiter_bytes():
+                        delivered_size += len(chunk)
+                        if delivered_size > max_bytes:
+                            raise AttachmentTooLargeError(
+                                f"Attachment exceeded the {max_bytes}-byte limit"
+                            )
+                        output.write(chunk)
+                        digest.update(chunk)
+                        if len(header) < _INTEGRITY_HEADER_BYTES:
+                            header += chunk[: _INTEGRITY_HEADER_BYTES - len(header)]
+                        tail = (tail + chunk)[-_INTEGRITY_TAIL_BYTES:]
+            output.flush()
+            os.fsync(output.fileno())
+
+        safe_name = _sanitize_attachment_filename(
+            str(attachment.get("name") or "unnamed-attachment")
+        )
+        final_name, reservation_fd = _deduplicated_filename(
+            directory_fd,
+            safe_name,
+        )
+        os.close(reservation_fd)
+        reservation_fd = None
+        os.replace(
+            temporary_name,
+            final_name,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+        )
+        temporary_name = ""
+        # The bytes are now on disk under their final name. Any validation from
+        # here on must never delete them, so a false-positive gate can never
+        # destroy valid data.
+        delivered = True
+
+        _verify_delivered_integrity(
+            filename=str(attachment.get("name") or "unnamed-attachment"),
+            path=str(destination / final_name),
+            header=header,
+            tail=tail,
+            delivered_size=delivered_size,
+            has_declared_size=has_declared_size,
+            declared_size=declared_size,
+        )
+
+        return {
+            "id": attachment["id"],
+            "originalFilename": str(attachment.get("name") or "unnamed-attachment"),
+            "filename": final_name,
+            "path": str(destination / final_name),
+            "contentType": attachment.get("contentType", ""),
+            "size": delivered_size,
+            "sha256": digest.hexdigest(),
+            "kind": "fileAttachment",
+            "isInline": bool(attachment.get("isInline", False)),
+        }
+    except BaseException:
+        if temporary_fd is not None:
+            os.close(temporary_fd)
+        if reservation_fd is not None:
+            os.close(reservation_fd)
+        _unlink_if_present(temporary_name, directory_fd)
+        # Once the bytes are delivered under their final name they are never
+        # removed, even on a validation failure: the caller must be able to
+        # inspect what actually arrived.
+        if not delivered:
+            _unlink_if_present(final_name, directory_fd)
+        raise
+    finally:
+        os.close(directory_fd)
+
+
+@mcp.tool()
+async def download_attachment(
+    message_id: str,
+    attachment_id: str,
+    destination_directory: str,
+    max_bytes: int = DEFAULT_ATTACHMENT_MAX_BYTES,
+    timeout_seconds: float = DEFAULT_ATTACHMENT_TIMEOUT_SECONDS,
+) -> str:
+    """Download an email attachment (xlsx, pdf, docx, ...) to a local file.
+
+    Use this to get an attachment's bytes; do not call Graph directly. Get
+    attachment_id from list_attachments or read_email. Returns the saved path.
+
+    Args:
+        message_id: ID of the email.
+        attachment_id: ID of the attachment (from list_attachments or read_email).
+        destination_directory: Caller-selected local quarantine or intake directory.
+        max_bytes: Maximum delivered byte count (default 100 MiB).
+        timeout_seconds: Total request timeout in seconds (default 30).
+
+    The response contains metadata only (including a sha256 of the delivered
+    bytes). Delivered bytes are validated on their own terms - hashed, and
+    structurally integrity-checked from their own magic-number signatures to
+    catch truncation - never by comparing the decoded byte count to Graph's
+    MIME/base64 ``size`` field, which legitimately differs. The server never
+    fully parses or executes the bytes, and never deletes a delivered file: a
+    payload that fails integrity is preserved on disk and the error names it.
+    Consumers own quarantine policy and processed-ID state. Only fileAttachment,
+    including inline files, is downloadable.
+    """
+    async with asyncio.timeout(timeout_seconds):
+        attachment = await _graph_get(
+            (
+                f"/messages/{_graph_path_segment(message_id)}/attachments/"
+                f"{_graph_path_segment(attachment_id)}"
+            ),
+            params={"$select": _ATTACH_LIST_FIELDS},
+            timeout=timeout_seconds,
+        )
+    kind = _attachment_kind(attachment)
+    if kind != "fileAttachment":
+        raise UnsupportedAttachmentKindError(attachment_id, kind)
+
+    response = await _download_file_attachment(
+        message_id=message_id,
+        attachment=attachment,
+        destination_directory=destination_directory,
+        max_bytes=max_bytes,
+        timeout_seconds=timeout_seconds,
+    )
+    return json.dumps(response, indent=1)
+
+
+# ---------------------------------------------------------------------------
+# Filing and folders
+# ---------------------------------------------------------------------------
 
 
 @mcp.tool()
@@ -705,468 +1205,6 @@ async def forward_email(
     await _add_attachments_to_message(draft_id, file_attachments)
     await _graph_post_no_response(f"/messages/{_graph_path_segment(draft_id)}/send")
     return json.dumps({"status": "forwarded", "id": message_id, "to": to})
-
-
-# ---------------------------------------------------------------------------
-# Attachments
-# ---------------------------------------------------------------------------
-_ATTACH_LIST_FIELDS = "id,name,contentType,size,isInline"
-_ATTACHMENT_KINDS = frozenset(
-    {"fileAttachment", "itemAttachment", "referenceAttachment"}
-)
-
-
-class AttachmentDeliveryError(RuntimeError):
-    """Base class for typed attachment-delivery failures."""
-
-    code = "attachment_delivery_error"
-
-
-class UnsupportedAttachmentKindError(AttachmentDeliveryError):
-    """Raised when Graph cannot provide a supported file payload."""
-
-    code = "unsupported_attachment_kind"
-
-    def __init__(self, attachment_id: str, kind: str) -> None:
-        self.attachment_id = attachment_id
-        self.kind = kind
-        super().__init__(
-            f"{self.code}: attachment {attachment_id!r} has kind {kind!r}; "
-            "only fileAttachment downloads are supported"
-        )
-
-
-class AttachmentTooLargeError(AttachmentDeliveryError):
-    """Raised before a download can exceed the configured decoded-size cap."""
-
-    code = "attachment_too_large"
-
-
-class AttachmentSizeMismatchError(AttachmentDeliveryError):
-    """Raised when Graph attachment metadata is internally invalid.
-
-    Note: this never compares the delivered decoded byte count to Graph's
-    declared ``size`` field. Graph reports the MIME/base64-encoded size while
-    the raw ``$value`` endpoint returns decoded bytes, so the two legitimately
-    differ. It only guards against nonsensical metadata (e.g. a negative size).
-    """
-
-    code = "attachment_size_mismatch"
-
-
-class AttachmentIntegrityError(AttachmentDeliveryError):
-    """Raised when delivered bytes fail structural integrity validation.
-
-    The delivered file is preserved on disk (never deleted) so a false-positive
-    gate can never destroy valid data; ``path`` names where the bytes were kept.
-    """
-
-    code = "attachment_integrity_failed"
-
-    def __init__(self, filename: str, path: str, reason: str):
-        self.filename = filename
-        self.path = path
-        self.reason = reason
-        super().__init__(
-            f"{self.code}: delivered attachment {filename!r} failed integrity "
-            f"validation ({reason}); the bytes were preserved for inspection "
-            f"at {path}"
-        )
-
-
-# Structural integrity is validated from magic-number signatures, not by fully
-# parsing content. We key off the delivered bytes themselves rather than Graph's
-# declared content type, since a content type can misdescribe the payload.
-_INTEGRITY_HEADER_BYTES = 8
-_INTEGRITY_TAIL_BYTES = 2048
-_PDF_MAGIC = b"%PDF-"
-_PDF_EOF = b"%%EOF"
-_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
-_ZIP_EOCD = b"PK\x05\x06"
-
-
-def _verify_delivered_integrity(
-    *,
-    filename: str,
-    path: str,
-    header: bytes,
-    tail: bytes,
-    delivered_size: int,
-    has_declared_size: bool,
-    declared_size: int,
-) -> None:
-    """Validate delivered bytes on their own terms, never against the MIME size.
-
-    Confirms structural integrity for formats the payload's own magic bytes
-    identify (PDF trailer, ZIP end-of-central-directory), which catches genuine
-    truncation. Unknown formats carry no structural claim and pass on the hash
-    alone. Raises :class:`AttachmentIntegrityError` (leaving the file in place)
-    when a recognized container is truncated.
-    """
-    if has_declared_size and declared_size > 0 and delivered_size == 0:
-        # Graph expected content but the raw endpoint returned nothing.
-        raise AttachmentIntegrityError(
-            filename, path, "delivered zero bytes for a non-empty attachment"
-        )
-    if header.startswith(_PDF_MAGIC):
-        if _PDF_EOF not in tail:
-            raise AttachmentIntegrityError(
-                filename, path, "PDF is missing its %%EOF trailer (truncated)"
-            )
-    elif any(header.startswith(magic) for magic in _ZIP_MAGICS):
-        if _ZIP_EOCD not in tail:
-            raise AttachmentIntegrityError(
-                filename,
-                path,
-                "ZIP container is missing its end-of-central-directory "
-                "record (truncated)",
-            )
-
-
-class UnsafeAttachmentDestinationError(AttachmentDeliveryError):
-    """Raised when a destination cannot be used without following a symlink."""
-
-    code = "unsafe_attachment_destination"
-
-
-def _attachment_kind(attachment: dict) -> str:
-    odata_type = str(attachment.get("@odata.type", ""))
-    kind = odata_type.rsplit(".", 1)[-1].lstrip("#")
-    return kind if kind in _ATTACHMENT_KINDS else "unknownAttachment"
-
-
-def _fmt_attachment(a: dict) -> dict:
-    return {
-        "id": a["id"],
-        "name": a.get("name", "unnamed"),
-        "contentType": a.get("contentType", ""),
-        "size": a.get("size", 0),
-        "kind": _attachment_kind(a),
-        "isInline": bool(a.get("isInline", False)),
-    }
-
-
-def _validate_graph_next_link(next_link: str) -> str:
-    """Keep bearer credentials on Microsoft Graph while following pagination."""
-    parsed = urlsplit(next_link)
-    if parsed.scheme or parsed.netloc:
-        if parsed.scheme != "https" or parsed.hostname != "graph.microsoft.com":
-            raise RuntimeError("Graph pagination returned an untrusted nextLink")
-    elif not next_link.startswith("/"):
-        raise RuntimeError("Graph pagination returned an invalid nextLink")
-    return next_link
-
-
-async def _list_all_attachments(message_id: str) -> list[dict]:
-    path = f"/messages/{_graph_path_segment(message_id)}/attachments"
-    params: dict | None = {"$select": _ATTACH_LIST_FIELDS}
-    attachments: list[dict] = []
-    seen_links: set[str] = set()
-
-    while path:
-        data = await _graph_get(path, params=params)
-        attachments.extend(data.get("value", []))
-        next_link = data.get("@odata.nextLink")
-        if not next_link:
-            break
-        path = _validate_graph_next_link(str(next_link))
-        if path in seen_links:
-            raise RuntimeError("Graph pagination returned a repeated nextLink")
-        seen_links.add(path)
-        params = None
-
-    return attachments
-
-
-@mcp.tool()
-async def list_attachments(message_id: str) -> str:
-    """List every attachment on an email, following Graph pagination.
-
-    Args:
-        message_id: ID of the email.
-
-    Returns file, inline file, item, and reference attachment metadata. Item
-    and reference attachments are visible here but cannot be downloaded.
-    """
-    attachments = await _list_all_attachments(message_id)
-    return json.dumps([_fmt_attachment(a) for a in attachments], indent=1)
-
-
-def _sanitize_attachment_filename(filename: str) -> str:
-    """Return one safe path segment while preserving ordinary filenames."""
-    sanitized = filename.replace("/", "_").replace("\\", "_")
-    sanitized = "".join(
-        "_" if ord(character) < 32 or ord(character) == 127 else character
-        for character in sanitized
-    )
-    while ".." in sanitized:
-        sanitized = sanitized.replace("..", "_")
-    sanitized = sanitized.replace("\x00", "_")
-    if sanitized in {"", ".", ".."}:
-        return "unnamed-attachment"
-    return sanitized
-
-
-def _safe_destination_directory(destination_directory: str) -> Path:
-    if not destination_directory or "\x00" in destination_directory:
-        raise UnsafeAttachmentDestinationError("Invalid destination directory")
-
-    requested_destination = Path(destination_directory).expanduser().absolute()
-    try:
-        requested_info = requested_destination.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        if stat.S_ISLNK(requested_info.st_mode):
-            raise UnsafeAttachmentDestinationError(
-                "Destination directory cannot be a symlink"
-            )
-
-    destination = requested_destination.resolve(strict=False)
-    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        info = destination.lstat()
-    except OSError as error:
-        raise UnsafeAttachmentDestinationError(
-            f"Cannot inspect destination directory: {error}"
-        ) from error
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise UnsafeAttachmentDestinationError(
-            "Destination must be a real directory, not a symlink or file"
-        )
-    return destination
-
-
-def _deduplicated_filename(directory_fd: int, filename: str) -> tuple[str, int]:
-    suffix = Path(filename).suffix
-    stem = filename[: -len(suffix)] if suffix else filename
-    collision_number = 0
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    while True:
-        candidate = (
-            filename
-            if collision_number == 0
-            else f"{stem} ({collision_number}){suffix}"
-        )
-        try:
-            reservation_fd = os.open(
-                candidate,
-                flags,
-                0o600,
-                dir_fd=directory_fd,
-            )
-            return candidate, reservation_fd
-        except FileExistsError:
-            collision_number += 1
-
-
-def _unlink_if_present(filename: str | None, directory_fd: int) -> None:
-    if not filename:
-        return
-    try:
-        os.unlink(filename, dir_fd=directory_fd)
-    except FileNotFoundError:
-        pass
-
-
-async def _download_file_attachment(
-    message_id: str,
-    attachment: dict,
-    destination_directory: str,
-    max_bytes: int,
-    timeout_seconds: float,
-) -> dict:
-    if max_bytes <= 0:
-        raise ValueError("max_bytes must be greater than zero")
-    if timeout_seconds <= 0:
-        raise ValueError("timeout_seconds must be greater than zero")
-
-    has_declared_size = attachment.get("size") is not None
-    declared_size = int(attachment.get("size", 0) or 0)
-    if declared_size < 0:
-        raise AttachmentSizeMismatchError(
-            f"Graph declared an invalid attachment size of {declared_size} bytes"
-        )
-    if declared_size > max_bytes:
-        raise AttachmentTooLargeError(
-            f"Attachment declares {declared_size} bytes, above the "
-            f"{max_bytes}-byte limit"
-        )
-
-    destination = _safe_destination_directory(destination_directory)
-    directory_flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        directory_flags |= os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        directory_flags |= os.O_NOFOLLOW
-    directory_fd = os.open(destination, directory_flags)
-    temporary_name = f".attachment-{uuid.uuid4().hex}.partial"
-    temporary_fd: int | None = None
-    final_name: str | None = None
-    reservation_fd: int | None = None
-    delivered = False
-
-    try:
-        temporary_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            temporary_flags |= os.O_NOFOLLOW
-        temporary_fd = os.open(
-            temporary_name,
-            temporary_flags,
-            0o600,
-            dir_fd=directory_fd,
-        )
-
-        attachment_id = str(attachment["id"])
-        raw_path = (
-            f"/messages/{_graph_path_segment(message_id)}/attachments/"
-            f"{_graph_path_segment(attachment_id)}/$value"
-        )
-        delivered_size = 0
-        digest = hashlib.sha256()
-        header = b""
-        tail = b""
-
-        with os.fdopen(temporary_fd, "wb", closefd=True) as output:
-            temporary_fd = None
-            async with asyncio.timeout(timeout_seconds):
-                async with _http.stream(
-                    "GET",
-                    raw_path,
-                    headers=_auth_headers(),
-                    timeout=httpx.Timeout(timeout_seconds),
-                ) as response:
-                    if response.status_code >= 400:
-                        await response.aread()
-                        _raise_graph_error(response)
-                    content_length = response.headers.get("Content-Length")
-                    if content_length and int(content_length) > max_bytes:
-                        raise AttachmentTooLargeError(
-                            f"Attachment response exceeds the {max_bytes}-byte limit"
-                        )
-                    async for chunk in response.aiter_bytes():
-                        delivered_size += len(chunk)
-                        if delivered_size > max_bytes:
-                            raise AttachmentTooLargeError(
-                                f"Attachment exceeded the {max_bytes}-byte limit"
-                            )
-                        output.write(chunk)
-                        digest.update(chunk)
-                        if len(header) < _INTEGRITY_HEADER_BYTES:
-                            header += chunk[: _INTEGRITY_HEADER_BYTES - len(header)]
-                        tail = (tail + chunk)[-_INTEGRITY_TAIL_BYTES:]
-            output.flush()
-            os.fsync(output.fileno())
-
-        safe_name = _sanitize_attachment_filename(
-            str(attachment.get("name") or "unnamed-attachment")
-        )
-        final_name, reservation_fd = _deduplicated_filename(
-            directory_fd,
-            safe_name,
-        )
-        os.close(reservation_fd)
-        reservation_fd = None
-        os.replace(
-            temporary_name,
-            final_name,
-            src_dir_fd=directory_fd,
-            dst_dir_fd=directory_fd,
-        )
-        temporary_name = ""
-        # The bytes are now on disk under their final name. Any validation from
-        # here on must never delete them, so a false-positive gate can never
-        # destroy valid data.
-        delivered = True
-
-        _verify_delivered_integrity(
-            filename=str(attachment.get("name") or "unnamed-attachment"),
-            path=str(destination / final_name),
-            header=header,
-            tail=tail,
-            delivered_size=delivered_size,
-            has_declared_size=has_declared_size,
-            declared_size=declared_size,
-        )
-
-        return {
-            "id": attachment["id"],
-            "originalFilename": str(attachment.get("name") or "unnamed-attachment"),
-            "filename": final_name,
-            "path": str(destination / final_name),
-            "contentType": attachment.get("contentType", ""),
-            "size": delivered_size,
-            "sha256": digest.hexdigest(),
-            "kind": "fileAttachment",
-            "isInline": bool(attachment.get("isInline", False)),
-        }
-    except BaseException:
-        if temporary_fd is not None:
-            os.close(temporary_fd)
-        if reservation_fd is not None:
-            os.close(reservation_fd)
-        _unlink_if_present(temporary_name, directory_fd)
-        # Once the bytes are delivered under their final name they are never
-        # removed, even on a validation failure: the caller must be able to
-        # inspect what actually arrived.
-        if not delivered:
-            _unlink_if_present(final_name, directory_fd)
-        raise
-    finally:
-        os.close(directory_fd)
-
-
-@mcp.tool()
-async def download_attachment(
-    message_id: str,
-    attachment_id: str,
-    destination_directory: str,
-    max_bytes: int = DEFAULT_ATTACHMENT_MAX_BYTES,
-    timeout_seconds: float = DEFAULT_ATTACHMENT_TIMEOUT_SECONDS,
-) -> str:
-    """Deliver a file attachment byte-faithfully to a local directory.
-
-    Args:
-        message_id: ID of the email.
-        attachment_id: ID of the attachment (use list_attachments to find IDs).
-        destination_directory: Caller-selected local quarantine or intake directory.
-        max_bytes: Maximum delivered byte count (default 100 MiB).
-        timeout_seconds: Total request timeout in seconds (default 30).
-
-    The response contains metadata only (including a sha256 of the delivered
-    bytes). Delivered bytes are validated on their own terms - hashed, and
-    structurally integrity-checked from their own magic-number signatures to
-    catch truncation - never by comparing the decoded byte count to Graph's
-    MIME/base64 ``size`` field, which legitimately differs. The server never
-    fully parses or executes the bytes, and never deletes a delivered file: a
-    payload that fails integrity is preserved on disk and the error names it.
-    Consumers own quarantine policy and processed-ID state. Only fileAttachment,
-    including inline files, is downloadable.
-    """
-    async with asyncio.timeout(timeout_seconds):
-        attachment = await _graph_get(
-            (
-                f"/messages/{_graph_path_segment(message_id)}/attachments/"
-                f"{_graph_path_segment(attachment_id)}"
-            ),
-            params={"$select": _ATTACH_LIST_FIELDS},
-            timeout=timeout_seconds,
-        )
-    kind = _attachment_kind(attachment)
-    if kind != "fileAttachment":
-        raise UnsupportedAttachmentKindError(attachment_id, kind)
-
-    response = await _download_file_attachment(
-        message_id=message_id,
-        attachment=attachment,
-        destination_directory=destination_directory,
-        max_bytes=max_bytes,
-        timeout_seconds=timeout_seconds,
-    )
-    return json.dumps(response, indent=1)
 
 
 # ---------------------------------------------------------------------------
